@@ -71,6 +71,7 @@ pub struct Client {
     pub connection: Connection,
     pub qh: QueueHandle<State>,
     pub display: WlDisplay,
+    pub registry: WlRegistry,
     pub state: State,
 }
 
@@ -264,11 +265,22 @@ pub struct DmabufFeedback {
     pub tranches: Vec<DmabufTranche>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmabufTranche {
     pub target_device: Option<libc::dev_t>,
+    pub flags: zwp_linux_dmabuf_feedback_v1::TrancheFlags,
     /// `(fourcc, modifier)` pairs resolved through the format table.
     pub formats: BTreeSet<(u32, u64)>,
+}
+
+impl Default for DmabufTranche {
+    fn default() -> Self {
+        Self {
+            target_device: None,
+            flags: zwp_linux_dmabuf_feedback_v1::TrancheFlags::empty(),
+            formats: BTreeSet::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -376,7 +388,7 @@ impl Client {
             .unwrap();
 
         let display = connection.display();
-        let _registry = display.get_registry(&qh, ());
+        let registry = display.get_registry(&qh, ());
         connection.flush().unwrap();
 
         let state = State {
@@ -408,6 +420,7 @@ impl Client {
             connection,
             qh,
             display,
+            registry,
             state,
         }
     }
@@ -522,6 +535,20 @@ impl Client {
             .iter()
             .filter(|global| global.interface == ZwpLinuxDmabufV1::interface().name)
             .count()
+    }
+
+    /// Rebinds the advertised dmabuf global at `version`, replacing the one bound on connect.
+    pub fn bind_dmabuf(&mut self, version: u32) {
+        let global = self
+            .state
+            .globals
+            .iter()
+            .find(|global| global.interface == ZwpLinuxDmabufV1::interface().name)
+            .unwrap();
+        assert!(global.version >= version);
+        let dmabuf = self.registry.bind(global.name, version, &self.qh, ());
+        self.state.dmabuf = Some(dmabuf);
+        self.connection.flush().unwrap();
     }
 
     pub fn default_dmabuf_feedback(&self) -> DmabufFeedbackObject {
@@ -972,6 +999,7 @@ impl Dispatch<WlRegistry, ()> for State {
                     state.ksim = Some(registry.bind(name, version, qh, ()));
                 } else if interface == ZwpLinuxDmabufV1::interface().name {
                     // Version 6 drops the main_device event, which is what clients allocate on.
+                    // Tests that need version 6 rebind with Client::bind_dmabuf().
                     let version = min(version, 5);
                     state.dmabuf = Some(registry.bind(name, version, qh, ()));
                 }
@@ -1592,7 +1620,9 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, Arc<Mutex<DmabufFeedbackData>>> for Stat
                     .collect();
                 data.pending_tranche.formats.extend(formats);
             }
-            zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags { .. } => (),
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags { flags } => {
+                data.pending_tranche.flags = flags.into_result().unwrap();
+            }
             zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
                 let tranche = std::mem::take(&mut data.pending_tranche);
                 data.pending.tranches.push(tranche);
