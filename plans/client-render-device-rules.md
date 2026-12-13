@@ -85,7 +85,8 @@ The host renders niri on an NVIDIA dGPU (`0000:01:00.0`, `renderD128`) because S
 - [x] Nested end-to-end Chrome check. Run in a private KWin workspace (AMD) with the nested niri on NVIDIA via PRIME render offload, mirroring the live topology. Unwrapped Chrome's GPU process got `--render-node-override=/dev/dri/renderD129`, crash count 0, no `--use-gl=disabled`, Mesa `libgallium` mapped, and only renderD129 fds. Its window displayed correctly. Unmatched clients got renderD128, and a rule with a missing device fell back with a warning.
 - [x] First independent review found a blocker (F1, below) plus should-fix items. Fixed in `f8863939` and re-verified with the nested check: an unmatched client connected first never saw the AMD global and stayed alive.
 - [x] Re-review of `f8863939` found nothing blocking. Its nits are fixed: `create` refuses once a client has connected (N1), the sampling pin keys on the dmabuf global a buffer came through (N3), and assignments that name the primary GPU no longer trip the wl_drm check (N4).
-- [ ] Final test-agent pass for the gaps the reviews collected.
+- [x] Final test-agent pass (`a29ac2c9`): state-level fallback, the late-create guard, and the v6 feedback view, each proven red.
+- [x] Review of `62f12975` and `a29ac2c9` found nothing blocking. Its should-fix is applied: a primary global re-created after clients connected is unfiltered, because the filter would not hide it and the client globals are gone.
 - [ ] Live TTY check, awaiting the user's decision.
 
 ## Decisions
@@ -121,7 +122,7 @@ The host renders niri on an NVIDIA dGPU (`0000:01:00.0`, `renderD128`) because S
 ## Known limits
 
 - Only GPUs that niri renders on at startup can be assigned. That excludes hot-plugged GPUs and the case where niri starts on an inactive VT, when `Tty::init` returns early. Clients assigned to such GPUs keep the primary GPU, with a warning.
-- If an assigned GPU or the primary renderer disappears at runtime, connected routed clients lose dmabuf until they reconnect. If the primary renderer is re-created, its new global is announced to connected routed clients regardless of the filter (F1), and those that bind it are disconnected.
+- If an assigned GPU or the primary renderer disappears at runtime, connected routed clients lose dmabuf until they reconnect. A primary renderer that comes back after clients have connected gets an unfiltered global, which routed clients may bind; Chromium does not rebind, so it stays without dmabuf until it restarts.
 - If niri started with wl_drm bound (no `render-device` rule at startup), it assigns nothing until it restarts. Removing the last rule keeps wl_drm hidden until restart.
 - Assigning clients onto an NVIDIA proprietary-driver GPU does not work for Chromium (see Surprises).
 - Every X11 client shares the xwayland-satellite connection, so they cannot be routed individually.

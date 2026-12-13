@@ -956,13 +956,23 @@ impl Tty {
                 DmabufFeedbackBuilder::new(render_node.dev_id(), primary_formats.clone())
                     .build()
                     .context("error building default dmabuf feedback")?;
-            let dmabuf_global = niri
-                .dmabuf_state
-                .create_global_with_filter_and_default_feedback::<State, _>(
-                    &niri.display_handle,
-                    &default_feedback,
-                    sees_primary_dmabuf_global,
-                );
+            let dmabuf_global = if niri.any_client_connected {
+                // The primary renderer came back after a device loss. Its loss removed the client
+                // globals, so assigned clients have no dmabuf global left, and a filter would not
+                // hide this one from connected clients anyway (see `ClientDmabufGlobals`).
+                niri.dmabuf_state
+                    .create_global_with_default_feedback::<State>(
+                        &niri.display_handle,
+                        &default_feedback,
+                    )
+            } else {
+                niri.dmabuf_state
+                    .create_global_with_filter_and_default_feedback::<State, _>(
+                        &niri.display_handle,
+                        &default_feedback,
+                        sees_primary_dmabuf_global,
+                    )
+            };
             assert!(self.dmabuf_global.replace(dmabuf_global).is_none());
 
             // DRM syncobj applies to dmabuf-backed buffers, so expose it alongside
