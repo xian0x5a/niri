@@ -1,6 +1,7 @@
 //! Render devices that client rules assign, as Wayland clients observe them over dmabuf.
 
 use std::collections::BTreeSet;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use smithay::backend::allocator::{Format, Fourcc, Modifier};
@@ -14,6 +15,7 @@ use super::*;
 use crate::backend::client_render_devices::{sees_primary_dmabuf_global, ClientDmabufGlobals};
 use crate::backend::tty::SurfaceDmabufFeedback;
 use crate::niri::State;
+use crate::utils::client_rules::{ClientProcess, ResolvedClientRules};
 use niri_config::client_rule::Match;
 use niri_config::{ClientRule, Config};
 
@@ -278,6 +280,16 @@ fn client_falls_back_to_primary_when_backend_refuses_its_render_device() {
     let Some(mut s) = Setup::with_client_rules(rules) else {
         return;
     };
+
+    // Positive control: the rule matches the connecting client, so the fallback below comes from
+    // the backend's refusal and not from an unmatched rule. Test clients live in this process, so
+    // any socket peer in this process presents the same facts as theirs.
+    let rules = s.f.niri().config.borrow().client_rules.clone();
+    let (_client_end, server_end) = UnixStream::pair().unwrap();
+    let process = ClientProcess::capture(&server_end).unwrap();
+    let resolved = ResolvedClientRules::compute(&rules, Some(&process));
+    assert!(rules[0].render_device.is_some());
+    assert_eq!(resolved.render_device, rules[0].render_device);
 
     // The headless backend refuses every render device; State::insert_client asks it.
     let id = s.f.add_client();
