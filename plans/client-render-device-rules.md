@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Client render device rules (N1)
@@ -87,7 +87,8 @@ The host renders niri on an NVIDIA dGPU (`0000:01:00.0`, `renderD128`) because S
 - [x] Re-review of `f8863939` found nothing blocking. Its nits are fixed: `create` refuses once a client has connected (N1), the sampling pin keys on the dmabuf global a buffer came through (N3), and assignments that name the primary GPU no longer trip the wl_drm check (N4).
 - [x] Final test-agent pass (`a29ac2c9`): state-level fallback, the late-create guard, and the v6 feedback view, each proven red.
 - [x] Review of `62f12975` and `a29ac2c9` found nothing blocking. Its should-fix is applied: a primary global re-created after clients connected is unfiltered, because the filter would not hide it and the client globals are gone.
-- [ ] Live TTY check, awaiting the user's decision.
+- [x] Merged to `main` as `13470ddf` and installed as `niri-custom-git 26.04.r363.g13470dd`. The Chrome rule was added only to the live config; persisting it in dotfiles belongs to the dotfiles work.
+- [x] Live TTY check passed (see Outcomes).
 
 ## Decisions
 
@@ -129,4 +130,16 @@ The host renders niri on an NVIDIA dGPU (`0000:01:00.0`, `renderD128`) because S
 
 ## Outcomes and retrospective
 
-Pending.
+Client render-device rules work on the live TTY session, where niri renders on NVIDIA:
+- **Matched Chrome renders on AMD.** An unwrapped Chrome launched through niri matched `exe="^/opt/google/chrome/chrome$"` and was assigned the AMD GPU. Its GPU process:
+  - got `--render-node-override=/dev/dri/renderD129`, with crash count 0 and no `--use-gl=disabled`;
+  - opened only `renderD129`;
+  - rendered on amdgpu, with about 94 ms of gfx engine time and 92 MB of VRAM in fdinfo;
+  - displayed correctly.
+- **Unmatched clients stay on NVIDIA.** 1Password, with no rule and no wrapper, stayed on `renderD128`. An unmatched `wayland-info` saw one dmabuf global, with main device `renderD128`, and no wl_drm.
+- **Nothing else regressed.** Apps still launched through the old per-app wrappers kept working, because their explicit override names the same GPU. Sunshine kept streaming with `hevc_nvenc`, and niri logged no warnings.
+
+Retrospective:
+- **Source reading and review found what tests missed.** Reading Chromium and wayland-backend sources shaped the design twice: Chromium's first-wins render node forced hiding wl_drm, and the fail-open filter during global creation made lazy creation unsafe. A review probe, not a test, found the second.
+- **Safety rule for reviewers.** One reviewer launched the installed niri nested in the live session, which re-ran the user's startup apps. Briefs must forbid launching any niri binary outside a private workspace with a scratch config.
+- **Lasting record.** The lasting decision is recorded in `docs/adr/0001-per-gpu-dmabuf-globals-for-client-render-devices.md`.
