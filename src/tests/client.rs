@@ -1,9 +1,12 @@
 use std::cmp::min;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fmt;
 use std::fmt::Write as _;
+use std::fs::File;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +23,8 @@ use smithay::reexports::wayland_protocols::wp::presentation_time::client::wp_pre
     self, WpPresentationFeedback,
 };
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1};
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1};
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
@@ -89,6 +94,7 @@ pub struct State {
     pub shm: Option<WlShm>,
     pub screencopy: Option<ZwlrScreencopyManagerV1>,
     pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    pub dmabuf: Option<ZwpLinuxDmabufV1>,
 
     pub windows: Vec<Window>,
     pub layers: Vec<LayerSurface>,
@@ -251,6 +257,40 @@ pub struct LayerConfigureProps {
     pub exclusive_edge: Option<zwlr_layer_surface_v1::Anchor>,
 }
 
+/// A complete dmabuf feedback, as the client saw it at a `done` event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DmabufFeedback {
+    pub main_device: Option<libc::dev_t>,
+    pub tranches: Vec<DmabufTranche>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DmabufTranche {
+    pub target_device: Option<libc::dev_t>,
+    /// `(fourcc, modifier)` pairs resolved through the format table.
+    pub formats: BTreeSet<(u32, u64)>,
+}
+
+#[derive(Default)]
+pub struct DmabufFeedbackData {
+    format_table: Vec<(u32, u64)>,
+    pending: DmabufFeedback,
+    pending_tranche: DmabufTranche,
+    /// Every feedback received so far, oldest first.
+    pub received: Vec<DmabufFeedback>,
+}
+
+pub struct DmabufFeedbackObject {
+    _feedback: ZwpLinuxDmabufFeedbackV1,
+    pub data: Arc<Mutex<DmabufFeedbackData>>,
+}
+
+impl DmabufFeedbackObject {
+    pub fn received(&self) -> Vec<DmabufFeedback> {
+        self.data.lock().unwrap().received.clone()
+    }
+}
+
 #[derive(Default)]
 pub struct SyncData {
     pub done: AtomicBool,
@@ -357,6 +397,7 @@ impl Client {
             shm: None,
             screencopy: None,
             ksim: None,
+            dmabuf: None,
             windows: Vec::new(),
             layers: Vec::new(),
         };
@@ -473,6 +514,36 @@ impl Client {
             .unwrap()
             .activate(token, surface);
         self.connection.flush().unwrap();
+    }
+
+    pub fn dmabuf_global_count(&self) -> usize {
+        self.state
+            .globals
+            .iter()
+            .filter(|global| global.interface == ZwpLinuxDmabufV1::interface().name)
+            .count()
+    }
+
+    pub fn default_dmabuf_feedback(&self) -> DmabufFeedbackObject {
+        let data = Arc::new(Mutex::new(DmabufFeedbackData::default()));
+        let dmabuf = self.state.dmabuf.as_ref().unwrap();
+        let feedback = dmabuf.get_default_feedback(&self.qh, data.clone());
+        self.connection.flush().unwrap();
+        DmabufFeedbackObject {
+            _feedback: feedback,
+            data,
+        }
+    }
+
+    pub fn surface_dmabuf_feedback(&self, surface: &WlSurface) -> DmabufFeedbackObject {
+        let data = Arc::new(Mutex::new(DmabufFeedbackData::default()));
+        let dmabuf = self.state.dmabuf.as_ref().unwrap();
+        let feedback = dmabuf.get_surface_feedback(surface, &self.qh, data.clone());
+        self.connection.flush().unwrap();
+        DmabufFeedbackObject {
+            _feedback: feedback,
+            data,
+        }
     }
 
     pub fn keyboard_enter_serial(&self) -> u32 {
@@ -899,6 +970,10 @@ impl Dispatch<WlRegistry, ()> for State {
                         ZwpKeyboardShortcutsInhibitManagerV1::interface().version,
                     );
                     state.ksim = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwpLinuxDmabufV1::interface().name {
+                    // Version 6 drops the main_device event, which is what clients allocate on.
+                    let version = min(version, 5);
+                    state.dmabuf = Some(registry.bind(name, version, qh, ()));
                 }
 
                 let global = Global {
@@ -1454,6 +1529,78 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for State {
         match event {
             zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => (),
             zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => (),
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLinuxDmabufV1,
+        _event: <ZwpLinuxDmabufV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        // Version 4 and later send formats only through feedback objects.
+        unreachable!()
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, Arc<Mutex<DmabufFeedbackData>>> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLinuxDmabufFeedbackV1,
+        event: <ZwpLinuxDmabufFeedbackV1 as wayland_client::Proxy>::Event,
+        data: &Arc<Mutex<DmabufFeedbackData>>,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        fn dev_t(device: &[u8]) -> libc::dev_t {
+            libc::dev_t::from_ne_bytes(device.try_into().unwrap())
+        }
+
+        let mut data = data.lock().unwrap();
+        match event {
+            zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
+                // Read with pread: the server shares one open file description between clients,
+                // so moving its offset would corrupt reads by other clients.
+                let mut table = vec![0; size as usize];
+                File::from(fd).read_exact_at(&mut table, 0).unwrap();
+                // Each entry is a u32 fourcc, 4 bytes of padding, and a u64 modifier.
+                data.format_table = table
+                    .chunks_exact(16)
+                    .map(|entry| {
+                        let fourcc = u32::from_ne_bytes(entry[0..4].try_into().unwrap());
+                        let modifier = u64::from_ne_bytes(entry[8..16].try_into().unwrap());
+                        (fourcc, modifier)
+                    })
+                    .collect();
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
+                data.pending.main_device = Some(dev_t(&device));
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
+                data.pending_tranche.target_device = Some(dev_t(&device));
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
+                let formats: Vec<_> = indices
+                    .chunks_exact(2)
+                    .map(|index| u16::from_ne_bytes(index.try_into().unwrap()))
+                    .map(|index| data.format_table[usize::from(index)])
+                    .collect();
+                data.pending_tranche.formats.extend(formats);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags { .. } => (),
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
+                let tranche = std::mem::take(&mut data.pending_tranche);
+                data.pending.tranches.push(tranche);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::Done => {
+                let feedback = std::mem::take(&mut data.pending);
+                data.received.push(feedback);
+            }
             _ => unreachable!(),
         }
     }

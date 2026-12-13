@@ -6,6 +6,7 @@ use std::time::Duration;
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use niri_config::Config;
+use smithay::backend::drm::DrmNode;
 use smithay::output::Output;
 
 use super::client::{Client, ClientId};
@@ -110,8 +111,25 @@ impl Fixture {
             restricted: false,
             credentials_unknown,
         });
+        self.connect_client(sock2)
+    }
 
-        let client = Client::new(sock2);
+    /// Adds a client that niri assigned `render_device` as if a client rule matched it.
+    pub fn add_client_with_render_device(&mut self, render_device: DrmNode) -> ClientId {
+        let (sock1, sock2) = UnixStream::pair().unwrap();
+        self.niri().insert_client(
+            NewClient {
+                client: sock1,
+                restricted: false,
+                credentials_unknown: false,
+            },
+            Some(render_device),
+        );
+        self.connect_client(sock2)
+    }
+
+    fn connect_client(&mut self, socket: UnixStream) -> ClientId {
+        let client = Client::new(socket);
         let id = client.id;
 
         let fd = client.event_loop.as_fd().try_clone_to_owned().unwrap();

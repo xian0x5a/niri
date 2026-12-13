@@ -1151,6 +1151,52 @@ mod tests {
     }
 
     #[test]
+    fn parse_client_rules() {
+        let parsed = do_parse(
+            r#"
+            client-rule {
+                match exe="^/usr/bin/foot$"
+                match exe="chromium"
+                exclude exe="beta"
+                render-device "/dev/dri/renderD129"
+            }
+            client-rule {
+                render-device "/dev/dri/by-path/pci-0000:01:00.0-render"
+            }
+            client-rule {}
+            "#,
+        );
+
+        let exe = |re: &str| client_rule::Match {
+            exe: Some(re.parse().unwrap()),
+        };
+        assert_eq!(
+            parsed.client_rules,
+            vec![
+                ClientRule {
+                    matches: vec![exe("^/usr/bin/foot$"), exe("chromium")],
+                    excludes: vec![exe("beta")],
+                    render_device: Some(PathBuf::from("/dev/dri/renderD129")),
+                },
+                ClientRule {
+                    matches: vec![],
+                    excludes: vec![],
+                    render_device: Some(PathBuf::from("/dev/dri/by-path/pci-0000:01:00.0-render")),
+                },
+                ClientRule::default(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_client_rule_invalid_regex() {
+        assert_parse_error(
+            r#"client-rule { match exe="(unclosed"; }"#,
+            "regex parse error",
+        );
+    }
+
+    #[test]
     fn parse() {
         let parsed = do_parse(
             r##"

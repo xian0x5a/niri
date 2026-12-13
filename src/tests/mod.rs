@@ -7,6 +7,7 @@ mod test_input_backend;
 
 mod animations;
 mod binds;
+mod client_rules;
 mod floating;
 mod frame_callbacks;
 mod fullscreen;
