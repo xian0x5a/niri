@@ -5,6 +5,10 @@
 //! the clients assigned to that device, and hides the primary global from them. Every client sees
 //! exactly one dmabuf global. niri still imports and composites every buffer on the primary
 //! device.
+//!
+//! These globals can only be created before any client connects. While wayland-backend creates a
+//! global, its filter does not know the global yet and lets libwayland announce it to every
+//! connected client; a client that then binds it is disconnected with a protocol error.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -28,21 +32,21 @@ pub struct ClientDmabufGlobals {
 }
 
 impl ClientDmabufGlobals {
-    /// Ensures a dmabuf global exists for the clients assigned `node`.
+    /// Creates the dmabuf global for the clients assigned `node`.
     ///
-    /// `primary_formats` returns the formats the primary renderer can import. niri calls it only
-    /// when it creates the global.
-    pub fn ensure(
+    /// Call only before any client connects; see the module documentation.
+    pub fn create(
         &mut self,
         niri: &mut Niri,
         node: DrmNode,
-        primary_formats: impl FnOnce() -> anyhow::Result<FormatSet>,
+        primary_formats: &FormatSet,
     ) -> anyhow::Result<()> {
-        if self.globals.contains_key(&node) {
-            return Ok(());
-        }
+        ensure!(
+            !self.globals.contains_key(&node),
+            "{node} already has a client dmabuf global"
+        );
 
-        let feedback = client_device_feedback(node, &primary_formats()?)?;
+        let feedback = client_device_feedback(node, primary_formats)?;
         let global = niri
             .dmabuf_state
             .create_global_with_filter_and_default_feedback::<State, _>(
@@ -54,6 +58,11 @@ impl ClientDmabufGlobals {
 
         self.globals.insert(node, global);
         Ok(())
+    }
+
+    /// Whether clients can be assigned `node`.
+    pub fn contains(&self, node: DrmNode) -> bool {
+        self.globals.contains_key(&node)
     }
 
     /// Removes the global of a render device that went away.
@@ -114,7 +123,9 @@ fn client_render_device(client: &Client) -> Option<DrmNode> {
 ///
 /// libwayland cannot hide a wl_drm global that EGL created from individual clients. Chromium takes
 /// the wl_drm device as its render node before it reads the dmabuf main device, so wl_drm must
-/// stay hidden while any client rule assigns a render device.
+/// stay hidden while any client rule assigns a render device. Backends refuse assignments while
+/// wl_drm is exposed: Chromium would render on the wl_drm device with formats meant for another
+/// one.
 pub fn wl_drm_allowed(config: &Config) -> bool {
     !config
         .client_rules

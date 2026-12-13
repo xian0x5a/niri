@@ -128,7 +128,6 @@ use wayland_server::protocol::wl_output::WlOutput;
 #[cfg(feature = "dbus")]
 use crate::a11y::A11y;
 use crate::animation::Clock;
-use crate::backend::client_render_devices::wl_drm_allowed;
 use crate::backend::tty::SurfaceDmabufFeedback;
 use crate::backend::{Backend, Headless, RenderResult, Tty, Winit};
 use crate::cursor::{CursorManager, CursorTextureCache, RenderCursor, XCursor};
@@ -829,13 +828,13 @@ impl State {
                 None => String::from("unknown process"),
             };
 
-            match self.backend.client_render_device(&mut self.niri, &path) {
+            match self.backend.client_render_device(&path) {
                 Ok(Some(node)) => {
-                    info!("client ({client_desc}) renders on {path:?} ({node})");
+                    info!("assigned render device {path:?} ({node}) to client ({client_desc})");
                     Some(node)
                 }
                 Ok(None) => {
-                    info!("client ({client_desc}) renders on {path:?}, the primary device");
+                    info!("client ({client_desc}) matched {path:?}, the primary render device");
                     None
                 }
                 Err(err) => {
@@ -1998,14 +1997,6 @@ impl State {
 
         if config.layer_rules != old_config.layer_rules {
             layer_rules_changed = true;
-        }
-
-        if wl_drm_allowed(&old_config) && !wl_drm_allowed(&config) {
-            warn!(
-                "client rules now assign render devices; a legacy wl_drm global, if the renderer \
-                 exposed one, stays until niri restarts, so Chromium-based clients may keep \
-                 the primary GPU"
-            );
         }
 
         if config.animations.window_resize.custom_shader
@@ -5693,21 +5684,26 @@ impl Niri {
             let select_render_dmabuf_feedback = |_: &WlSurface, _: &SurfaceData| &feedback.render;
 
             // Clients assigned another render device keep the default feedback of their own
-            // dmabuf global; this primary-device feedback would contradict it.
-            //
+            // dmabuf global; this primary-device feedback would contradict it. The check is per
+            // surface because a popup tree can mix clients, such as an input method popup.
+            let on_output_and_primary_device = |surface: &WlSurface, _: &SurfaceData| {
+                client_uses_primary_render_device(surface).then(|| output.clone())
+            };
+            let on_scanout_output_and_primary_device =
+                |surface: &WlSurface, states: &SurfaceData| {
+                    surface_primary_scanout_output(surface, states)
+                        .filter(|_| client_uses_primary_render_device(surface))
+                };
+
             // Only fullscreen layout windows can benefit from primary-plane scanout feedback. Keep
             // layer-shell, pointer, DnD, inactive, and composited windows on render feedback to
             // avoid pushing clients into fragile scanout-oriented allocations.
             for mapped in self.layout.windows_for_output(output) {
-                if !client_uses_primary_render_device(mapped.toplevel().wl_surface()) {
-                    continue;
-                }
-
                 let allow_direct_scanout_feedback =
                     direct_scanout_feedback_window == Some(mapped.id());
                 mapped.window.send_dmabuf_feedback(
                     output,
-                    |_, _| Some(output.clone()),
+                    on_output_and_primary_device,
                     |surface, states| {
                         select_window_dmabuf_feedback(
                             allow_direct_scanout_feedback,
@@ -5719,53 +5715,38 @@ impl Niri {
             }
 
             for surface in layer_map_for_output(output).layers() {
-                if !client_uses_primary_render_device(surface.wl_surface()) {
-                    continue;
-                }
-
                 surface.send_dmabuf_feedback(
                     output,
-                    |_, _| Some(output.clone()),
+                    on_output_and_primary_device,
                     select_render_dmabuf_feedback,
                 );
             }
 
-            if let Some(surface) = self.output_state[output]
-                .lock_surface
-                .as_ref()
-                .filter(|surface| client_uses_primary_render_device(surface.wl_surface()))
-            {
+            if let Some(surface) = &self.output_state[output].lock_surface {
                 send_dmabuf_feedback_surface_tree(
                     surface.wl_surface(),
                     output,
-                    |_, _| Some(output.clone()),
+                    on_output_and_primary_device,
                     select_render_dmabuf_feedback,
                 );
             }
 
-            if let Some(surface) = self
-                .dnd_icon
-                .as_ref()
-                .map(|icon| &icon.surface)
-                .filter(|surface| client_uses_primary_render_device(surface))
-            {
+            if let Some(surface) = self.dnd_icon.as_ref().map(|icon| &icon.surface) {
                 send_dmabuf_feedback_surface_tree(
                     surface,
                     output,
-                    surface_primary_scanout_output,
+                    on_scanout_output_and_primary_device,
                     select_render_dmabuf_feedback,
                 );
             }
 
             if let CursorImageStatus::Surface(surface) = &self.cursor_manager.cursor_image() {
-                if client_uses_primary_render_device(surface) {
-                    send_dmabuf_feedback_surface_tree(
-                        surface,
-                        output,
-                        surface_primary_scanout_output,
-                        select_render_dmabuf_feedback,
-                    );
-                }
+                send_dmabuf_feedback_surface_tree(
+                    surface,
+                    output,
+                    on_scanout_output_and_primary_device,
+                    select_render_dmabuf_feedback,
+                );
             }
         }
     }

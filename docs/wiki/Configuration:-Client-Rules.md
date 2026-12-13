@@ -22,6 +22,7 @@ client-rule {
 Matches a regular expression against the executable path of the process that opened the Wayland connection, as read from `/proc/<pid>/exe` when niri accepts the connection.
 
 It does not match when niri cannot identify the client process or read its executable path, or when the path is not valid UTF-8.
+When a running program's executable is replaced on disk, for example by a package upgrade, Linux appends ` (deleted)` to the path, so a pattern anchored with `$` stops matching new connections from that process.
 A process can choose how it is launched, so do not use this matcher as a security check.
 
 The executable belongs to the Wayland connection.
@@ -48,17 +49,21 @@ client-rule {
 Niri advertises the device as the client's linux-dmabuf main device and offers only formats with the LINEAR modifier, which niri's render device can import.
 Clients that pick their GPU from the compositor's main device, such as Chromium and Electron, then render on that device without any command-line flags or environment variables.
 Whether other clients follow the main device depends on their graphics stack.
+A matching client that renders on another GPU anyway still receives only LINEAR formats, so assign only clients that follow the main device.
 Niri does not send these clients direct scanout hints.
 
 The assigned device must be able to render into LINEAR buffers.
 Mesa drivers can; the proprietary NVIDIA driver (tested with 620.85.02) cannot allocate the LINEAR buffers Chromium asks for, so Chromium assigned to an NVIDIA device falls back to software rendering.
 Assign clients away from an NVIDIA GPU rather than onto one.
 
-Niri keeps a client on its own render device and logs a warning when the configured path is not a DRM device, when niri has no working renderer on it, or when niri's renderer cannot import LINEAR buffers.
+Niri can assign only GPUs that it renders on when it starts, because it must set up each GPU's buffer-sharing global before any client connects.
+GPUs that appear later, or that niri cannot render on, cannot be assigned.
+Niri keeps a client on its own render device and logs a warning when the configured path is not a DRM device or is not one of those GPUs.
 Niri logs which device each matching client received.
 
-While any client rule sets `render-device`, niri does not expose the legacy `wl_drm` global.
+When niri starts with a `render-device` rule in its configuration, it does not expose the legacy `wl_drm` global.
 Chromium takes its GPU from `wl_drm` when it can see it, and niri cannot hide `wl_drm` from individual clients.
-If a configuration reload adds the first `render-device` rule, `wl_drm` stays until niri restarts.
+If niri started without such a rule and exposed `wl_drm`, it assigns no render devices until it restarts, and a configuration reload that adds the first rule only logs a warning for each matching client.
+Likewise, removing the last rule keeps `wl_drm` hidden until niri restarts.
 
 This property currently works only when niri runs on a TTY or nested in a winit window.

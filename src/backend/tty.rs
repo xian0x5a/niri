@@ -102,6 +102,8 @@ pub struct Tty {
     dmabuf_global: Option<DmabufGlobal>,
     // Dmabuf globals for clients that client rules assign a non-primary render device.
     client_dmabuf_globals: ClientDmabufGlobals,
+    // Whether the primary renderer exposes the legacy wl_drm global.
+    wl_drm_bound: bool,
     // The output config had changed, but the session is paused, so we need to update it on resume.
     update_output_config_on_resume: bool,
     // Whether the debug tinting is enabled.
@@ -544,6 +546,7 @@ impl Tty {
             devices: HashMap::new(),
             dmabuf_global: None,
             client_dmabuf_globals: ClientDmabufGlobals::default(),
+            wl_drm_bound: false,
             update_output_config_on_resume: false,
             debug_tint: false,
             ipc_outputs: Arc::new(Mutex::new(HashMap::new())),
@@ -591,6 +594,39 @@ impl Tty {
 
             if let Err(err) = self.device_added(device_id, path, niri) {
                 warn!("error adding device: {err:?}");
+            }
+        }
+
+        // No client has connected yet, which client dmabuf globals require. GPUs that appear
+        // later get no client global, and clients assigned to them keep the primary device.
+        self.create_client_dmabuf_globals(niri);
+    }
+
+    fn create_client_dmabuf_globals(&mut self, niri: &mut Niri) {
+        if self.dmabuf_global.is_none() || self.wl_drm_bound {
+            return;
+        }
+
+        let primary_formats = match self.gpu_manager.single_renderer(&self.primary_render_node) {
+            Ok(renderer) => renderer.dmabuf_formats(),
+            Err(err) => {
+                warn!("error creating the primary renderer for client dmabuf globals: {err:?}");
+                return;
+            }
+        };
+
+        let nodes: HashSet<DrmNode> = self
+            .devices
+            .values()
+            .filter_map(|device| device.render_node)
+            .filter(|node| *node != self.primary_render_node)
+            .collect();
+        for node in nodes {
+            if let Err(err) = self
+                .client_dmabuf_globals
+                .create(niri, node, &primary_formats)
+            {
+                warn!("error creating the client dmabuf global for {node}: {err:?}");
             }
         }
     }
@@ -893,6 +929,7 @@ impl Tty {
                 trace!("error binding legacy EGL to wl_display: {err}");
             } else {
                 debug!("bound legacy EGL to wl_display");
+                self.wl_drm_bound = true;
             }
 
             let gles_renderer = renderer.as_gles_renderer();
@@ -1239,7 +1276,10 @@ impl Tty {
                 debug!("destroying the primary renderer");
 
                 match self.gpu_manager.single_renderer(&self.primary_render_node) {
-                    Ok(mut renderer) => renderer.unbind_wl_display(),
+                    Ok(mut renderer) => {
+                        renderer.unbind_wl_display();
+                        self.wl_drm_bound = false;
+                    }
                     Err(err) => {
                         warn!("error creating renderer during device removal: {err}");
                     }
@@ -2171,6 +2211,16 @@ impl Tty {
     }
 
     pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
+        // niri samples every client buffer on the primary GPU. A linux-dmabuf v6 client assigned
+        // another device names that device as its sampling device, because its feedback
+        // advertises it; importing there would add a GPU-to-GPU copy on every commit.
+        if dmabuf
+            .node()
+            .is_some_and(|node| self.client_dmabuf_globals.contains(node))
+        {
+            dmabuf.set_node(Some(self.primary_render_node));
+        }
+
         let mut renderer = match self.gpu_manager.single_renderer(&self.primary_render_node) {
             Ok(renderer) => renderer,
             Err(err) => {
@@ -2193,37 +2243,24 @@ impl Tty {
         }
     }
 
-    pub fn client_render_device(
-        &mut self,
-        niri: &mut Niri,
-        path: &Path,
-    ) -> anyhow::Result<Option<DrmNode>> {
+    pub fn client_render_device(&self, path: &Path) -> anyhow::Result<Option<DrmNode>> {
+        ensure!(
+            !self.wl_drm_bound,
+            "niri exposes the legacy wl_drm global, which Chromium prefers; \
+             restart niri to apply render-device rules"
+        );
+
         let node = render_node_from_path(path)?;
         if node == self.primary_render_node {
             return Ok(None);
         }
 
-        // A device that niri itself renders on passed niri's hardware EGL checks, so clients can
-        // render there too. This also respects ignore-drm-device.
+        // Client globals exist only for GPUs that niri renders on, so the device passed niri's
+        // hardware EGL checks and ignore-drm-device.
         ensure!(
-            self.devices
-                .values()
-                .any(|device| device.render_node == Some(node)),
-            "niri has no working renderer on {node}"
+            self.client_dmabuf_globals.contains(node),
+            "niri had no working renderer on {node} when it started"
         );
-        ensure!(
-            self.dmabuf_global.is_some(),
-            "the primary renderer is not initialized"
-        );
-
-        let gpu_manager = &mut self.gpu_manager;
-        let primary_render_node = self.primary_render_node;
-        self.client_dmabuf_globals.ensure(niri, node, || {
-            let renderer = gpu_manager
-                .single_renderer(&primary_render_node)
-                .context("error creating the primary renderer")?;
-            Ok(renderer.dmabuf_formats())
-        })?;
 
         Ok(Some(node))
     }

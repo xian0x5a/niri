@@ -179,14 +179,10 @@ impl Backend {
     ///
     /// Returns `None` when `path` is the primary render device, and an error when the device
     /// cannot serve clients; the client then keeps the primary device.
-    pub fn client_render_device(
-        &mut self,
-        niri: &mut Niri,
-        path: &Path,
-    ) -> anyhow::Result<Option<DrmNode>> {
+    pub fn client_render_device(&self, path: &Path) -> anyhow::Result<Option<DrmNode>> {
         match self {
-            Backend::Tty(tty) => tty.client_render_device(niri, path),
-            Backend::Winit(winit) => winit.client_render_device(niri, path),
+            Backend::Tty(tty) => tty.client_render_device(path),
+            Backend::Winit(winit) => winit.client_render_device(path),
             Backend::Headless(_) => {
                 anyhow::bail!("the headless backend cannot assign render devices")
             }

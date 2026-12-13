@@ -92,7 +92,7 @@ impl Setup {
 
         let mut client_globals = ClientDmabufGlobals::default();
         client_globals
-            .ensure(niri, node, || Ok(primary_formats().into_iter().collect()))
+            .create(niri, node, &primary_formats().into_iter().collect())
             .unwrap();
 
         Some(Self {
