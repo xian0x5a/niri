@@ -9,6 +9,7 @@ use smithay::backend::drm::DrmNode;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::dmabuf::DmabufGlobal;
 
 use crate::niri::Niri;
 use crate::utils::id::IdCounter;
@@ -167,9 +168,9 @@ impl Backend {
         }
     }
 
-    pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
+    pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf, global: &DmabufGlobal) -> bool {
         match self {
-            Backend::Tty(tty) => tty.import_dmabuf(dmabuf),
+            Backend::Tty(tty) => tty.import_dmabuf(dmabuf, global),
             Backend::Winit(winit) => winit.import_dmabuf(dmabuf),
             Backend::Headless(headless) => headless.import_dmabuf(dmabuf),
         }

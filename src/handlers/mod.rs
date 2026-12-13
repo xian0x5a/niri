@@ -437,13 +437,8 @@ impl DmabufHandler for State {
         &mut self.niri.dmabuf_state
     }
 
-    fn dmabuf_imported(
-        &mut self,
-        _global: &DmabufGlobal,
-        dmabuf: Dmabuf,
-        notifier: ImportNotifier,
-    ) {
-        if self.backend.import_dmabuf(&dmabuf) {
+    fn dmabuf_imported(&mut self, global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        if self.backend.import_dmabuf(&dmabuf, global) {
             let _ = notifier.successful::<State>();
         } else {
             notifier.failed();

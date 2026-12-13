@@ -342,6 +342,11 @@ pub struct Niri {
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub dmabuf_state: DmabufState,
+    /// Whether any Wayland client has connected.
+    ///
+    /// Globals hidden from some clients can only be created before then; see
+    /// [`ClientDmabufGlobals`](crate::backend::client_render_devices::ClientDmabufGlobals).
+    pub any_client_connected: bool,
     pub drm_syncobj_state: Option<DrmSyncobjState>,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub seat_state: SeatState<State>,
@@ -3066,6 +3071,7 @@ impl Niri {
             shm_state,
             output_manager_state,
             dmabuf_state,
+            any_client_connected: false,
             drm_syncobj_state: None,
             fractional_scale_manager_state,
             seat_state,
@@ -3211,6 +3217,7 @@ impl Niri {
             render_device,
         });
 
+        self.any_client_connected = true;
         if let Err(err) = self.display_handle.insert_client(client, data) {
             warn!("error inserting client: {err}");
         }

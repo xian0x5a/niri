@@ -34,13 +34,17 @@ pub struct ClientDmabufGlobals {
 impl ClientDmabufGlobals {
     /// Creates the dmabuf global for the clients assigned `node`.
     ///
-    /// Call only before any client connects; see the module documentation.
+    /// Fails once a client has connected; see the module documentation.
     pub fn create(
         &mut self,
         niri: &mut Niri,
         node: DrmNode,
         primary_formats: &FormatSet,
     ) -> anyhow::Result<()> {
+        ensure!(
+            !niri.any_client_connected,
+            "a client already connected, so the global would disconnect clients that bind it"
+        );
         ensure!(
             !self.globals.contains_key(&node),
             "{node} already has a client dmabuf global"
@@ -63,6 +67,11 @@ impl ClientDmabufGlobals {
     /// Whether clients can be assigned `node`.
     pub fn contains(&self, node: DrmNode) -> bool {
         self.globals.contains_key(&node)
+    }
+
+    /// Whether `global` is one of these globals.
+    pub fn contains_global(&self, global: &DmabufGlobal) -> bool {
+        self.globals.values().any(|own| own == global)
     }
 
     /// Removes the global of a render device that went away.

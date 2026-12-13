@@ -2210,14 +2210,11 @@ impl Tty {
         }
     }
 
-    pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
+    pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf, global: &DmabufGlobal) -> bool {
         // niri samples every client buffer on the primary GPU. A linux-dmabuf v6 client assigned
         // another device names that device as its sampling device, because its feedback
         // advertises it; importing there would add a GPU-to-GPU copy on every commit.
-        if dmabuf
-            .node()
-            .is_some_and(|node| self.client_dmabuf_globals.contains(node))
-        {
+        if self.client_dmabuf_globals.contains_global(global) {
             dmabuf.set_node(Some(self.primary_render_node));
         }
 
@@ -2244,22 +2241,21 @@ impl Tty {
     }
 
     pub fn client_render_device(&self, path: &Path) -> anyhow::Result<Option<DrmNode>> {
-        ensure!(
-            !self.wl_drm_bound,
-            "niri exposes the legacy wl_drm global, which Chromium prefers; \
-             restart niri to apply render-device rules"
-        );
-
         let node = render_node_from_path(path)?;
         if node == self.primary_render_node {
             return Ok(None);
         }
 
+        ensure!(
+            !self.wl_drm_bound,
+            "niri exposes the legacy wl_drm global, which Chromium prefers; \
+             restart niri to apply render-device rules"
+        );
         // Client globals exist only for GPUs that niri renders on, so the device passed niri's
         // hardware EGL checks and ignore-drm-device.
         ensure!(
             self.client_dmabuf_globals.contains(node),
-            "niri had no working renderer on {node} when it started"
+            "niri assigns only GPUs that it could render on at startup and that are still present"
         );
 
         Ok(Some(node))

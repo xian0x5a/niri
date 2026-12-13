@@ -469,12 +469,6 @@ impl Winit {
     }
 
     pub fn client_render_device(&self, path: &Path) -> anyhow::Result<Option<DrmNode>> {
-        ensure!(
-            !self.wl_drm_bound,
-            "niri exposes the legacy wl_drm global, which Chromium prefers; \
-             restart niri to apply render-device rules"
-        );
-
         let node = render_node_from_path(path)?;
         let primary_render_node = self.render_node.context("niri has no render node")?;
         if node == primary_render_node {
@@ -482,8 +476,13 @@ impl Winit {
         }
 
         ensure!(
+            !self.wl_drm_bound,
+            "niri exposes the legacy wl_drm global, which Chromium prefers; \
+             restart niri to apply render-device rules"
+        );
+        ensure!(
             self.client_dmabuf_globals.contains(node),
-            "niri could not use {node} when it started"
+            "niri assigns only render nodes that it could open at startup"
         );
 
         Ok(Some(node))

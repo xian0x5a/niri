@@ -45,16 +45,21 @@ The host renders niri on an NVIDIA dGPU (`0000:01:00.0`, `renderD128`) because S
 3. Shared backend helper: add `src/backend/client_render_devices.rs`. It holds:
    - render-node resolution for a configured path;
    - the LINEAR-only feedback for an assigned device;
-   - `ClientDmabufGlobals`, one lazily created, filtered dmabuf global per assigned device;
+   - `ClientDmabufGlobals`, one filtered dmabuf global per non-primary GPU, created at backend init before any client connects;
    - the primary-global filter;
    - the wl_drm policy;
    - a shared "disable now, destroy later" helper.
 4. Client insertion: add `State::insert_client`, which captures the process, resolves rules, asks the backend for the device, logs, and passes the node to `Niri::insert_client`. The node is stored in `ClientState::render_device`. Move all callers to `State::insert_client`.
-5. TTY: filter the primary global, implement `client_render_device`, tear down client globals when their device or the primary renderer goes away, and skip wl_drm when any rule sets `render-device`.
-6. Winit: filter the primary global, implement `client_render_device` with an open check (winit has no view of other GPUs), and apply the same wl_drm policy.
-7. Per-surface feedback: in `Niri::send_dmabuf_feedbacks`, skip windows, layer surfaces, lock surfaces, the DnD icon, and cursor surfaces that belong to routed clients.
-8. Config reload: warn when render-device rules first appear while wl_drm may still be bound. wl_drm cannot be removed safely at runtime.
-9. Docs: add a wiki page `Configuration:-Client-Rules.md` and link it from the sidebar and the configuration introduction.
+5. TTY:
+   - filter the primary global;
+   - create client globals at the end of `Tty::init` for every other GPU niri renders on;
+   - have `client_render_device` only look globals up, and refuse while wl_drm is bound;
+   - pin v6 sampling-device hints at an assigned GPU to the primary GPU before import;
+   - tear down client globals when their device or the primary renderer goes away;
+   - skip wl_drm when the startup config has a `render-device` rule.
+6. Winit: filter the primary global, create client globals in `Winit::init` for every openable `/dev/dri/renderD*` (winit has no renderer on other GPUs), and apply the same wl_drm policy.
+7. Per-surface feedback: in `Niri::send_dmabuf_feedbacks`, skip every surface (window trees, layer surfaces, lock surfaces, the DnD icon, cursor surfaces) whose own client is routed.
+8. Docs: add a wiki page `Configuration:-Client-Rules.md` and link it from the sidebar, the configuration introduction, and the mkdocs nav.
 
 ## Validation
 
@@ -75,15 +80,20 @@ The host renders niri on an NVIDIA dGPU (`0000:01:00.0`, `renderD128`) because S
 ## Progress
 
 - [x] Investigated the smithay dmabuf API, the niri TTY/winit dmabuf paths, the Chromium source, and the live device layout.
-- [ ] Production implementation committed.
-- [ ] Tests added by the test agent.
-- [ ] Nested end-to-end Chrome check.
-- [ ] Independent review and fixes.
+- [x] Production implementation committed (`861fb2fd`, docs note `4d70cba8`).
+- [x] Tests added by the test agent, each proven red (`a376013f`).
+- [x] Nested end-to-end Chrome check. Run in a private KWin workspace (AMD) with the nested niri on NVIDIA via PRIME render offload, mirroring the live topology. Unwrapped Chrome's GPU process got `--render-node-override=/dev/dri/renderD129`, crash count 0, no `--use-gl=disabled`, Mesa `libgallium` mapped, and only renderD129 fds. Its window displayed correctly. Unmatched clients got renderD128, and a rule with a missing device fell back with a warning.
+- [x] First independent review found a blocker (F1, below) plus should-fix items. Fixed in `f8863939` and re-verified with the nested check: an unmatched client connected first never saw the AMD global and stayed alive.
+- [x] Re-review of `f8863939` found nothing blocking. Its nits are fixed: `create` refuses once a client has connected (N1), the sampling pin keys on the dmabuf global a buffer came through (N3), and assignments that name the primary GPU no longer trip the wl_drm check (N4).
+- [ ] Final test-agent pass for the gaps the reviews collected.
 - [ ] Live TTY check, awaiting the user's decision.
 
 ## Decisions
 
-- **Per-device filtered dmabuf globals, created lazily.** Each assigned device gets one `zwp_linux_dmabuf_v1` global. Its filter admits only clients whose `ClientState::render_device` equals that node. The primary global admits only clients without an assignment. The assignment is immutable per connection, so filters stay pure. A global appears on first use, so config reloads that introduce new devices need no extra plumbing.
+- **Per-GPU filtered dmabuf globals, created at backend init.** Each non-primary GPU gets one `zwp_linux_dmabuf_v1` global. Its filter admits only clients whose `ClientState::render_device` equals that node. The primary global admits only clients without an assignment. The assignment is immutable per connection, so filters stay pure. Because the globals cover every GPU, a config reload can add or change rules for those GPUs without a restart.
+  - Rejected: lazy creation on the first matching client. That killed connected clients (see F1 under Surprises).
+  - Rejected: patching wayland-backend so the filter knows the global during creation. It would add a fork dependency; it remains a possible upstream follow-up.
+  - Rejected: one global with per-client default feedback. It needs a smithay hook.
 - **Usability check on TTY: niri must already run a renderer on the device.** This reuses niri's own hardware and non-software EGL validation and respects `ignore-drm-device`. Rejected: only opening the render node, because a node that opens can still lack a working userspace driver, and the client would then fall back to software rendering, the failure this feature exists to remove.
 - **Hide wl_drm when any rule sets `render-device`; keep it otherwise.** Weighted matrix, with criteria routing works 35, unmatched behavior unchanged 25, simplicity 25, reload robustness 15:
 
@@ -94,20 +104,27 @@ The host renders niri on an NVIDIA dGPU (`0000:01:00.0`, `renderD128`) because S
   | W3 | Create client globals before wl_drm so they come first in the registry | 3 | 5 | 2 | 1 | 2.95 |
 
   W2 scores highest, but it removes wl_drm for configs that never use this feature, which contradicts "unmatched clients exactly as today". For a config with render-device rules, W1 behaves exactly like W2. W1 is chosen because the feature stays strictly opt-in. W3 was rejected because it depends on Chromium's internal ordering and breaks after any reload that adds a device. Every unmatched client still renders on the primary GPU, through dmabuf feedback instead of wl_drm.
+- **Refuse assignments while wl_drm is bound.** Chromium would take the wl_drm device (NVIDIA) and still receive LINEAR-only formats, which NVIDIA cannot allocate, so it would fall back to software rendering. Keeping the client on the primary GPU is the safe outcome.
 - **LINEAR-only tranche that targets the assigned device.** This mirrors the path that works today. Chromium needs the tranche target to equal `main_device`.
+- **Pin assigned-GPU sampling hints to the primary GPU.** Mesa EGL binds v6 and calls `set_sampling_device` with the device from the sampling tranche, which is the assigned GPU. niri pins every buffer that arrives through a client global to the primary GPU, so the primary renderer imports it directly instead of importing on the assigned GPU and copying. The pin keys on the global, not on the hinted device, so unassigned clients keep today's import path.
+- **Guard the init-only invariant in code.** `Niri::any_client_connected` is set before the first client is inserted, and `ClientDmabufGlobals::create` fails once it is set, so a later caller cannot reintroduce F1.
 - **No direct scanout for routed clients in N1.** niri skips their per-surface feedback, so the surfaces keep the client's own default feedback.
 - **Winit glue ships with N1.** It is about 20 lines over the shared helper, and it lets a nested niri verify Chrome routing on real hardware without touching the live session.
 
 ## Surprises and discoveries
 
 - Chromium sets its render node from whichever of `wl_drm.device` and dmabuf `main_device` arrives first. On this host, wl_drm comes first, so dmabuf feedback alone cannot route Chromium.
+- **F1:** wayland-backend 0.3.17 (`sys/server_impl`) adds a new global to `known_globals` only after `wl_global_create` returns. During creation, its filter returns `true` for the still-unknown global, so libwayland announces a filtered global to every connected registry. Binding it then fails with "global … is unavailable", which disconnects the client. The reviewer reproduced this with a probe. A filtered global is therefore safe only if it is created before any client connects.
+- The proprietary NVIDIA driver (620.85.02) cannot create the LINEAR `RGBA_8888` Scanout|Rendering buffer Chromium asks for. Chromium assigned to NVIDIA with LINEAR-only formats crashes its GPU process three times and then falls back to `--use-gl=disabled`. This came from the first nested run, where niri sat on AMD and routed Chrome to NVIDIA. The design target, AMD/Mesa clients with niri on NVIDIA, works.
+- Mesa 26 binds linux-dmabuf v6 and uses `set_sampling_device`. The original plan wrongly assumed that no client did.
 
 ## Known limits
 
-- A v6 client that calls `set_sampling_device(<assigned device>)` makes smithay's multi-GPU renderer import on that device and copy. This works but is slower. No known client binds v6 today: Chromium binds v4.
-- If an assigned device or the primary renderer disappears at runtime, connected routed clients lose dmabuf until they reconnect. New clients fall back to the primary device.
+- Only GPUs that niri renders on at startup can be assigned. That excludes hot-plugged GPUs and the case where niri starts on an inactive VT, when `Tty::init` returns early. Clients assigned to such GPUs keep the primary GPU, with a warning.
+- If an assigned GPU or the primary renderer disappears at runtime, connected routed clients lose dmabuf until they reconnect. If the primary renderer is re-created, its new global is announced to connected routed clients regardless of the filter (F1), and those that bind it are disconnected.
+- If niri started with wl_drm bound (no `render-device` rule at startup), it assigns nothing until it restarts. Removing the last rule keeps wl_drm hidden until restart.
+- Assigning clients onto an NVIDIA proprietary-driver GPU does not work for Chromium (see Surprises).
 - Every X11 client shares the xwayland-satellite connection, so they cannot be routed individually.
-- When the first render-device rule appears through a config reload, wl_drm stays visible until niri restarts, so Chromium-based clients may keep using the primary GPU until then. niri logs a warning.
 
 ## Outcomes and retrospective
 
