@@ -50,6 +50,10 @@ Clients that pick their GPU from the compositor's main device, such as Chromium 
 Whether other clients follow the main device depends on their graphics stack.
 Niri does not send these clients direct scanout hints.
 
+The assigned device must be able to render into LINEAR buffers.
+Mesa drivers can; the proprietary NVIDIA driver (tested with 620.85.02) cannot allocate the LINEAR buffers Chromium asks for, so Chromium assigned to an NVIDIA device falls back to software rendering.
+Assign clients away from an NVIDIA GPU rather than onto one.
+
 Niri keeps a client on its own render device and logs a warning when the configured path is not a DRM device, when niri has no working renderer on it, or when niri's renderer cannot import LINEAR buffers.
 Niri logs which device each matching client received.
 
