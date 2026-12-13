@@ -22,7 +22,7 @@ use niri_config::{
     WarpMouseToFocusMode, WorkspaceReference, Xkb,
 };
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::drm::DrmDeviceFd;
+use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::input::{InputTime, Keycode, TouchSlot};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
@@ -128,6 +128,7 @@ use wayland_server::protocol::wl_output::WlOutput;
 #[cfg(feature = "dbus")]
 use crate::a11y::A11y;
 use crate::animation::Clock;
+use crate::backend::client_render_devices::wl_drm_allowed;
 use crate::backend::tty::SurfaceDmabufFeedback;
 use crate::backend::{Backend, Headless, RenderResult, Tty, Winit};
 use crate::cursor::{CursorManager, CursorTextureCache, RenderCursor, XCursor};
@@ -194,6 +195,7 @@ use crate::ui::hotkey_overlay::HotkeyOverlay;
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
+use crate::utils::client_rules::{ClientProcess, ResolvedClientRules};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
 use crate::utils::spawning::{CHILD_DISPLAY, CHILD_ENV};
 use crate::utils::transaction::Transaction;
@@ -201,9 +203,10 @@ use crate::utils::vblank_throttle::VBlankThrottle;
 use crate::utils::watcher::Watcher;
 use crate::utils::xwayland::satellite::Satellite;
 use crate::utils::{
-    center, center_f64, get_monotonic_time, ipc_transform_to_smithay, is_mapped, logical_output,
-    make_screenshot_path, output_matches_name, output_size, panel_orientation,
-    send_scale_transform, winit_scale, write_png_rgba8, xwayland, ClientEnvironment,
+    center, center_f64, client_uses_primary_render_device, get_monotonic_time,
+    ipc_transform_to_smithay, is_mapped, logical_output, make_screenshot_path, output_matches_name,
+    output_size, panel_orientation, send_scale_transform, winit_scale, write_png_rgba8, xwayland,
+    ClientEnvironment,
 };
 use crate::window::mapped::{MappedId, WindowCastRenderElements};
 use crate::window::{
@@ -798,6 +801,56 @@ pub struct State {
 }
 
 impl State {
+    /// Accepts a Wayland client connection and assigns it a render device from client rules.
+    ///
+    /// The device is fixed here because clients choose where to allocate buffers from their
+    /// first dmabuf feedback, before they create any window.
+    pub fn insert_client(&mut self, client: NewClient) {
+        let process = if client.credentials_unknown {
+            None
+        } else {
+            match ClientProcess::capture(&client.client) {
+                Ok(process) => Some(process),
+                Err(err) => {
+                    trace!("error identifying the Wayland client process: {err}");
+                    None
+                }
+            }
+        };
+
+        let rules =
+            ResolvedClientRules::compute(&self.niri.config.borrow().client_rules, process.as_ref());
+
+        let render_device = rules.render_device.and_then(|path| {
+            let client_desc = match &process {
+                Some(ClientProcess { pid, exe }) => {
+                    format!("pid {pid}, exe {}", exe.as_deref().unwrap_or("unknown"))
+                }
+                None => String::from("unknown process"),
+            };
+
+            match self.backend.client_render_device(&mut self.niri, &path) {
+                Ok(Some(node)) => {
+                    info!("client ({client_desc}) renders on {path:?} ({node})");
+                    Some(node)
+                }
+                Ok(None) => {
+                    info!("client ({client_desc}) renders on {path:?}, the primary device");
+                    None
+                }
+                Err(err) => {
+                    warn!(
+                        "client ({client_desc}) keeps the primary render device \
+                         because {path:?} is unusable: {err:?}"
+                    );
+                    None
+                }
+            }
+        });
+
+        self.niri.insert_client(client, render_device);
+    }
+
     pub fn new(
         config: Config,
         event_loop: LoopHandle<'static, State>,
@@ -1947,6 +2000,14 @@ impl State {
             layer_rules_changed = true;
         }
 
+        if wl_drm_allowed(&old_config) && !wl_drm_allowed(&config) {
+            warn!(
+                "client rules now assign render devices; a legacy wl_drm global, if the renderer \
+                 exposed one, stays until niri restarts, so Chromium-based clients may keep \
+                 the primary GPU"
+            );
+        }
+
         if config.animations.window_resize.custom_shader
             != old_config.animations.window_resize.custom_shader
         {
@@ -2905,7 +2966,7 @@ impl Niri {
             let socket_name = socket_source.socket_name().to_os_string();
             event_loop
                 .insert_source(socket_source, move |client, _, state| {
-                    state.niri.insert_client(NewClient {
+                    state.insert_client(NewClient {
                         client,
                         restricted: false,
                         credentials_unknown: false,
@@ -3129,7 +3190,7 @@ impl Niri {
         niri
     }
 
-    pub fn insert_client(&mut self, client: NewClient) {
+    pub fn insert_client(&mut self, client: NewClient, render_device: Option<DrmNode>) {
         let NewClient {
             client,
             restricted,
@@ -3156,6 +3217,7 @@ impl Niri {
             restricted,
             credentials_unknown,
             client_environment,
+            render_device,
         });
 
         if let Err(err) = self.display_handle.insert_client(client, data) {
@@ -5630,10 +5692,17 @@ impl Niri {
             };
             let select_render_dmabuf_feedback = |_: &WlSurface, _: &SurfaceData| &feedback.render;
 
+            // Clients assigned another render device keep the default feedback of their own
+            // dmabuf global; this primary-device feedback would contradict it.
+            //
             // Only fullscreen layout windows can benefit from primary-plane scanout feedback. Keep
             // layer-shell, pointer, DnD, inactive, and composited windows on render feedback to
             // avoid pushing clients into fragile scanout-oriented allocations.
             for mapped in self.layout.windows_for_output(output) {
+                if !client_uses_primary_render_device(mapped.toplevel().wl_surface()) {
+                    continue;
+                }
+
                 let allow_direct_scanout_feedback =
                     direct_scanout_feedback_window == Some(mapped.id());
                 mapped.window.send_dmabuf_feedback(
@@ -5650,6 +5719,10 @@ impl Niri {
             }
 
             for surface in layer_map_for_output(output).layers() {
+                if !client_uses_primary_render_device(surface.wl_surface()) {
+                    continue;
+                }
+
                 surface.send_dmabuf_feedback(
                     output,
                     |_, _| Some(output.clone()),
@@ -5657,7 +5730,11 @@ impl Niri {
                 );
             }
 
-            if let Some(surface) = &self.output_state[output].lock_surface {
+            if let Some(surface) = self.output_state[output]
+                .lock_surface
+                .as_ref()
+                .filter(|surface| client_uses_primary_render_device(surface.wl_surface()))
+            {
                 send_dmabuf_feedback_surface_tree(
                     surface.wl_surface(),
                     output,
@@ -5666,7 +5743,12 @@ impl Niri {
                 );
             }
 
-            if let Some(surface) = self.dnd_icon.as_ref().map(|icon| &icon.surface) {
+            if let Some(surface) = self
+                .dnd_icon
+                .as_ref()
+                .map(|icon| &icon.surface)
+                .filter(|surface| client_uses_primary_render_device(surface))
+            {
                 send_dmabuf_feedback_surface_tree(
                     surface,
                     output,
@@ -5676,12 +5758,14 @@ impl Niri {
             }
 
             if let CursorImageStatus::Surface(surface) = &self.cursor_manager.cursor_image() {
-                send_dmabuf_feedback_surface_tree(
-                    surface,
-                    output,
-                    surface_primary_scanout_output,
-                    select_render_dmabuf_feedback,
-                );
+                if client_uses_primary_render_device(surface) {
+                    send_dmabuf_feedback_surface_tree(
+                        surface,
+                        output,
+                        surface_primary_scanout_output,
+                        select_render_dmabuf_feedback,
+                    );
+                }
             }
         }
     }
@@ -7954,6 +8038,8 @@ pub struct ClientState {
     pub credentials_unknown: bool,
     /// Environment captured from the process that opened this client's Wayland connection.
     pub client_environment: Option<ClientEnvironment>,
+    /// Render device that client rules assigned instead of the primary one.
+    pub render_device: Option<DrmNode>,
 }
 
 impl ClientData for ClientState {

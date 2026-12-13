@@ -105,7 +105,7 @@ impl Fixture {
 
     fn add_client_inner(&mut self, credentials_unknown: bool) -> ClientId {
         let (sock1, sock2) = UnixStream::pair().unwrap();
-        self.niri().insert_client(NewClient {
+        self.niri_state().insert_client(NewClient {
             client: sock1,
             restricted: false,
             credentials_unknown,

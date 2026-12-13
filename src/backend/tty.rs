@@ -62,6 +62,10 @@ use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 
+use super::client_render_devices::{
+    destroy_dmabuf_global_later, render_node_from_path, sees_primary_dmabuf_global, wl_drm_allowed,
+    ClientDmabufGlobals,
+};
 use super::{virtual_output, IpcOutputMap, OutputId, RenderResult, VirtualOutputMarker};
 use crate::frame_clock::FrameClock;
 use crate::niri::{Niri, RedrawState, State};
@@ -96,6 +100,8 @@ pub struct Tty {
     // The dma-buf global corresponds to the output device (the primary GPU). It is only `Some()`
     // if we have a device corresponding to the primary GPU.
     dmabuf_global: Option<DmabufGlobal>,
+    // Dmabuf globals for clients that client rules assign a non-primary render device.
+    client_dmabuf_globals: ClientDmabufGlobals,
     // The output config had changed, but the session is paused, so we need to update it on resume.
     update_output_config_on_resume: bool,
     // Whether the debug tinting is enabled.
@@ -537,6 +543,7 @@ impl Tty {
             ignored_nodes: HashSet::new(),
             devices: HashMap::new(),
             dmabuf_global: None,
+            client_dmabuf_globals: ClientDmabufGlobals::default(),
             update_output_config_on_resume: false,
             debug_tint: false,
             ipc_outputs: Arc::new(Mutex::new(HashMap::new())),
@@ -879,7 +886,9 @@ impl Tty {
                 .single_renderer(&render_node)
                 .context("error creating renderer")?;
 
-            if let Err(err) = renderer.bind_wl_display(&niri.display_handle) {
+            if !wl_drm_allowed(&self.config.borrow()) {
+                debug!("not binding legacy EGL to wl_display: client rules assign render devices");
+            } else if let Err(err) = renderer.bind_wl_display(&niri.display_handle) {
                 // wl_drm is on its way out so this is expected on most modern distros.
                 trace!("error binding legacy EGL to wl_display: {err}");
             } else {
@@ -912,9 +921,10 @@ impl Tty {
                     .context("error building default dmabuf feedback")?;
             let dmabuf_global = niri
                 .dmabuf_state
-                .create_global_with_default_feedback::<State>(
+                .create_global_with_filter_and_default_feedback::<State, _>(
                     &niri.display_handle,
                     &default_feedback,
+                    sees_primary_dmabuf_global,
                 );
             assert!(self.dmabuf_global.replace(dmabuf_global).is_none());
 
@@ -1239,20 +1249,10 @@ impl Tty {
                 if let Some(global) = self.dmabuf_global.take() {
                     niri.disable_drm_syncobj_state();
 
-                    niri.dmabuf_state
-                        .disable_global::<State>(&niri.display_handle, &global);
-                    niri.event_loop
-                        .insert_source(
-                            Timer::from_duration(Duration::from_secs(10)),
-                            move |_, _, state| {
-                                state
-                                    .niri
-                                    .dmabuf_state
-                                    .destroy_global::<State>(&state.niri.display_handle, global);
-                                TimeoutAction::Drop
-                            },
-                        )
-                        .unwrap();
+                    destroy_dmabuf_global_later(niri, global);
+
+                    // Client globals advertise formats that the primary renderer imports.
+                    self.client_dmabuf_globals.clear(niri);
 
                     // Clear the dmabuf feedbacks for all surfaces.
                     for device in self.devices.values_mut() {
@@ -1263,6 +1263,10 @@ impl Tty {
                 } else {
                     error!("dmabuf global was already missing");
                 }
+            }
+
+            if was_last && render_node != self.primary_render_node {
+                self.client_dmabuf_globals.remove(niri, render_node);
             }
 
             if was_last {
@@ -2187,6 +2191,41 @@ impl Tty {
                 false
             }
         }
+    }
+
+    pub fn client_render_device(
+        &mut self,
+        niri: &mut Niri,
+        path: &Path,
+    ) -> anyhow::Result<Option<DrmNode>> {
+        let node = render_node_from_path(path)?;
+        if node == self.primary_render_node {
+            return Ok(None);
+        }
+
+        // A device that niri itself renders on passed niri's hardware EGL checks, so clients can
+        // render there too. This also respects ignore-drm-device.
+        ensure!(
+            self.devices
+                .values()
+                .any(|device| device.render_node == Some(node)),
+            "niri has no working renderer on {node}"
+        );
+        ensure!(
+            self.dmabuf_global.is_some(),
+            "the primary renderer is not initialized"
+        );
+
+        let gpu_manager = &mut self.gpu_manager;
+        let primary_render_node = self.primary_render_node;
+        self.client_dmabuf_globals.ensure(niri, node, || {
+            let renderer = gpu_manager
+                .single_renderer(&primary_render_node)
+                .context("error creating the primary renderer")?;
+            Ok(renderer.dmabuf_formats())
+        })?;
+
+        Ok(Some(node))
     }
 
     pub fn early_import(&mut self, surface: &WlSurface) {

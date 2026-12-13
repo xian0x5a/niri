@@ -40,6 +40,8 @@ use crate::niri::ClientState;
 mod client_environment;
 pub use client_environment::ClientEnvironment;
 
+pub mod client_rules;
+
 pub mod id;
 pub mod region;
 pub mod scale;
@@ -510,6 +512,18 @@ pub fn client_environment_matches(
     data.client_environment
         .as_ref()
         .is_some_and(|environment| environment.matches(pattern))
+}
+
+/// Whether the surface's client renders on the primary render device.
+///
+/// Clients that client rules assigned another device received a matching default dmabuf feedback,
+/// which per-surface feedback built for the primary device must not override.
+pub fn client_uses_primary_render_device(surface: &WlSurface) -> bool {
+    surface.client().is_none_or(|client| {
+        client
+            .get_data::<ClientState>()
+            .is_none_or(|data| data.render_device.is_none())
+    })
 }
 
 pub fn get_credentials_for_client(dh: &DisplayHandle, client: &Client) -> Option<Credentials> {

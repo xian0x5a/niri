@@ -1,10 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::fs::File;
 use std::mem;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Context as _;
+use anyhow::{ensure, Context as _};
 use niri_config::{Config, OutputName};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmNode;
@@ -24,6 +26,9 @@ use smithay::reexports::winit::window::WindowAttributes;
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::presentation::Refresh;
 
+use super::client_render_devices::{
+    render_node_from_path, sees_primary_dmabuf_global, wl_drm_allowed, ClientDmabufGlobals,
+};
 use super::{IpcOutputMap, OutputId, RenderResult};
 use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::debug::draw_damage;
@@ -37,6 +42,7 @@ pub struct Winit {
     damage_tracker: OutputDamageTracker,
     render_node: Option<DrmNode>,
     dmabuf_global: Option<DmabufGlobal>,
+    client_dmabuf_globals: ClientDmabufGlobals,
     #[cfg(feature = "xdp-gnome-screencast")]
     gbm_device: Option<smithay::backend::allocator::gbm::GbmDevice<smithay::utils::DeviceFd>>,
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
@@ -175,6 +181,7 @@ impl Winit {
             damage_tracker,
             render_node: None,
             dmabuf_global: None,
+            client_dmabuf_globals: ClientDmabufGlobals::default(),
             #[cfg(feature = "xdp-gnome-screencast")]
             gbm_device: None,
             ipc_outputs,
@@ -183,7 +190,9 @@ impl Winit {
 
     pub fn init(&mut self, niri: &mut Niri) {
         let renderer = self.backend.renderer();
-        if let Err(err) = renderer.bind_wl_display(&niri.display_handle) {
+        if !wl_drm_allowed(&self.config.borrow()) {
+            debug!("not binding legacy EGL to wl_display: client rules assign render devices");
+        } else if let Err(err) = renderer.bind_wl_display(&niri.display_handle) {
             // wl_drm is on its way out so this is expected on most modern distros.
             trace!("error binding legacy EGL to wl_display: {err}");
         } else {
@@ -261,12 +270,19 @@ impl Winit {
         let dmabuf_global = match default_feedback() {
             Ok(feedback) => niri
                 .dmabuf_state
-                .create_global_with_default_feedback::<State>(&niri.display_handle, &feedback),
+                .create_global_with_filter_and_default_feedback::<State, _>(
+                    &niri.display_handle,
+                    &feedback,
+                    sees_primary_dmabuf_global,
+                ),
             Err(err) => {
                 debug!("failed building default dmabuf feedback, falling back to v3: {err:?}");
                 let primary_formats = renderer.dmabuf_formats();
-                niri.dmabuf_state
-                    .create_global::<State>(&niri.display_handle, primary_formats)
+                niri.dmabuf_state.create_global_with_filter::<State, _>(
+                    &niri.display_handle,
+                    primary_formats,
+                    sees_primary_dmabuf_global,
+                )
             }
         };
         assert!(self.dmabuf_global.replace(dmabuf_global).is_none());
@@ -402,6 +418,38 @@ impl Winit {
     pub fn toggle_debug_tint(&mut self) {
         let renderer = self.backend.renderer();
         renderer.set_debug_flags(renderer.debug_flags() ^ DebugFlags::TINT);
+    }
+
+    pub fn client_render_device(
+        &mut self,
+        niri: &mut Niri,
+        path: &Path,
+    ) -> anyhow::Result<Option<DrmNode>> {
+        let node = render_node_from_path(path)?;
+        let primary_render_node = self.render_node.context("niri has no render node")?;
+        if node == primary_render_node {
+            return Ok(None);
+        }
+
+        // Winit has no view of other GPUs, so check at least that clients can open the device.
+        let node_path = node
+            .dev_path()
+            .context("the render node has no device path")?;
+        File::options()
+            .read(true)
+            .write(true)
+            .open(&node_path)
+            .with_context(|| format!("error opening {node_path:?}"))?;
+        ensure!(
+            self.dmabuf_global.is_some(),
+            "the primary dmabuf global is not initialized"
+        );
+
+        let renderer = self.backend.renderer();
+        self.client_dmabuf_globals
+            .ensure(niri, node, || Ok(renderer.dmabuf_formats()))?;
+
+        Ok(Some(node))
     }
 
     pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {

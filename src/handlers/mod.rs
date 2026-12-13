@@ -503,7 +503,7 @@ impl SecurityContextHandler for State {
             .event_loop
             .insert_source(source, move |client, _, state| {
                 trace!("inserting a new restricted client, context={context:?}");
-                state.niri.insert_client(NewClient {
+                state.insert_client(NewClient {
                     client,
                     restricted: true,
                     credentials_unknown: false,

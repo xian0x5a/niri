@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +12,8 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::niri::Niri;
 use crate::utils::id::IdCounter;
+
+pub mod client_render_devices;
 
 pub mod tty;
 pub use tty::Tty;
@@ -169,6 +172,24 @@ impl Backend {
             Backend::Tty(tty) => tty.import_dmabuf(dmabuf),
             Backend::Winit(winit) => winit.import_dmabuf(dmabuf),
             Backend::Headless(headless) => headless.import_dmabuf(dmabuf),
+        }
+    }
+
+    /// Returns the render node that client rules assign through the configured `path`.
+    ///
+    /// Returns `None` when `path` is the primary render device, and an error when the device
+    /// cannot serve clients; the client then keeps the primary device.
+    pub fn client_render_device(
+        &mut self,
+        niri: &mut Niri,
+        path: &Path,
+    ) -> anyhow::Result<Option<DrmNode>> {
+        match self {
+            Backend::Tty(tty) => tty.client_render_device(niri, path),
+            Backend::Winit(winit) => winit.client_render_device(niri, path),
+            Backend::Headless(_) => {
+                anyhow::bail!("the headless backend cannot assign render devices")
+            }
         }
     }
 

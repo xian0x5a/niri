@@ -34,6 +34,7 @@
 * [Miscellaneous](./Configuration:-Miscellaneous.md)
 * [Window Rules](./Configuration:-Window-Rules.md)
 * [Layer Rules](./Configuration:-Layer-Rules.md)
+* [Client Rules](./Configuration:-Client-Rules.md)
 * [Animations](./Configuration:-Animations.md)
 * [Gestures](./Configuration:-Gestures.md)
 * [Recent Windows](./Configuration:-Recent-Windows.md)

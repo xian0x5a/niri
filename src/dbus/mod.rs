@@ -63,7 +63,7 @@ impl DBusServers {
             niri.event_loop
                 .insert_source(from_service_channel, move |event, _, state| match event {
                     calloop::channel::Event::Msg(new_client) => {
-                        state.niri.insert_client(new_client);
+                        state.insert_client(new_client);
                     }
                     calloop::channel::Event::Closed => (),
                 })

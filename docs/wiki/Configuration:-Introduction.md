@@ -10,6 +10,7 @@ You can find documentation for various sections of the config on these wiki page
 * [top-level options](./Configuration:-Miscellaneous.md)
 * [`window-rule {}`](./Configuration:-Window-Rules.md)
 * [`layer-rule {}`](./Configuration:-Layer-Rules.md)
+* [`client-rule {}`](./Configuration:-Client-Rules.md)
 * [`animations {}`](./Configuration:-Animations.md)
 * [`gestures {}`](./Configuration:-Gestures.md)
 * [`recent-windows {}`](./Configuration:-Recent-Windows.md)

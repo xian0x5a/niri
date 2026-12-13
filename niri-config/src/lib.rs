@@ -31,6 +31,7 @@ pub mod macros;
 pub mod animations;
 pub mod appearance;
 pub mod binds;
+pub mod client_rule;
 pub mod debug;
 pub mod error;
 pub mod gestures;
@@ -47,6 +48,7 @@ pub mod workspace;
 pub use crate::animations::{Animation, Animations};
 pub use crate::appearance::*;
 pub use crate::binds::*;
+pub use crate::client_rule::ClientRule;
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
 pub use crate::gestures::Gestures;
@@ -87,6 +89,7 @@ pub struct Config {
     pub xwayland_satellite: XwaylandSatellite,
     pub window_rules: Vec<WindowRule>,
     pub layer_rules: Vec<LayerRule>,
+    pub client_rules: Vec<ClientRule>,
     pub binds: Binds,
     pub switch_events: SwitchBinds,
     pub debug: Debug,
@@ -168,6 +171,7 @@ where
                     | "spawn-sh-at-startup"
                     | "window-rule"
                     | "layer-rule"
+                    | "client-rule"
                     | "workspace"
                     | "include"
             ) && !seen.insert(name)
@@ -217,6 +221,7 @@ where
                 "spawn-sh-at-startup" => m_push!(spawn_sh_at_startup),
                 "window-rule" => m_push!(window_rules),
                 "layer-rule" => m_push!(layer_rules),
+                "client-rule" => m_push!(client_rules),
                 "workspace" => m_push!(workspaces),
 
                 // Single-part sections.
@@ -2489,6 +2494,7 @@ mod tests {
                     },
                 },
             ],
+            client_rules: [],
             binds: Binds(
                 [
                     Bind {
